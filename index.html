@@ -153,6 +153,10 @@
 (function () {
   var canvas = document.getElementById('tree')
   var ctx = canvas.getContext('2d')
+  // 泛光：先把亮部画到一张半尺寸的离屏画布，模糊之后叠加回来
+  var bloomCanvas = document.createElement('canvas')
+  var bloomCtx = bloomCanvas.getContext('2d')
+  var bloomScale = 0.5
   var countEl = document.getElementById('count')
   var vitalityEl = document.getElementById('vitality')
   var fishesEl = document.getElementById('fishes')
@@ -300,6 +304,8 @@
     canvas.width = Math.floor(canvas.clientWidth * ratio)
     canvas.height = Math.floor(canvas.clientHeight * ratio)
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+    bloomCanvas.width = Math.max(1, Math.floor(canvas.clientWidth * bloomScale))
+    bloomCanvas.height = Math.max(1, Math.floor(canvas.clientHeight * bloomScale))
     layout()
     seedDust()
     draw()
@@ -349,6 +355,8 @@
     var t = now()
     var pal = palette()
     ctx.clearRect(0, 0, width, height)
+    bloomCtx.setTransform(1, 0, 0, 1, 0, 0)
+    bloomCtx.clearRect(0, 0, bloomCanvas.width, bloomCanvas.height)
 
     // 夜空
     var sky = ctx.createLinearGradient(0, 0, 0, height)
@@ -418,8 +426,11 @@
       ctx.moveTo(groundPoint.x, groundPoint.y)
       var total = segs
       var visible = Math.max(1, Math.ceil(total * grow))
-      for (var s = 0; s < visible && s < segs; s++) ctx.lineTo(spine[s].x, spine[s].y)
-      ctx.stroke()
+      var prev = groundPoint
+      for (var s = 0; s < visible && s < segs; s++) {
+        wobbleLine(ctx, prev.x, prev.y, spine[s].x, spine[s].y, s * 7 + 3, t, 1.8 * Math.max(0.7, view.scale))
+        prev = spine[s]
+      }
       ctx.lineCap = 'butt'
 
       // 树根
@@ -456,10 +467,7 @@
 
       ctx.strokeStyle = pal.trunk
       ctx.lineWidth = Math.max(1, 2.2 * view.scale)
-      ctx.beginPath()
-      ctx.moveTo(base.x, base.y)
-      ctx.lineTo(cx, cy)
-      ctx.stroke()
+      wobbleLine(ctx, base.x, base.y, cx, cy, point.node.seed % 1000, t, 2.4 * Math.max(0.7, view.scale))
 
       if (point.node.parent) {
         var from = screen(point.from)
@@ -477,14 +485,18 @@
       var active = index === hover || index === selected
       var radius = (point.node.kind === 'creation' ? 7 : point.node.kind === 'state' ? 4 : 5) * Math.max(0.8, view.scale) * (0.4 + 0.6 * p)
 
-      // 光晕（叠加）
-      var halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 6 * (0.7 + 0.3 * Math.sin(t / 700 + point.phase)))
-      halo.addColorStop(0, hexToRgba(color, active ? 0.34 : 0.2))
+      // 光晕：画到离屏画布上，最后统一模糊叠加
+      var bx = cx * bloomScale
+      var by = cy * bloomScale
+      var br = Math.max(1, radius * 7 * bloomScale)
+      var halo = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
+      halo.addColorStop(0, hexToRgba(color, active ? 0.55 : 0.34))
+      halo.addColorStop(0.45, hexToRgba(color, active ? 0.22 : 0.12))
       halo.addColorStop(1, 'rgba(0,0,0,0)')
-      ctx.fillStyle = halo
-      ctx.beginPath()
-      ctx.arc(cx, cy, radius * 6, 0, Math.PI * 2)
-      ctx.fill()
+      bloomCtx.fillStyle = halo
+      bloomCtx.beginPath()
+      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
+      bloomCtx.fill()
 
       // 本体
       ctx.fillStyle = hexToRgba(color, active ? 1 : 0.9)
@@ -519,6 +531,15 @@
     })
     ctx.restore()
 
+    // 泛光叠加：模糊 + lighter。浏览器不支持 filter 时退化成直接叠加（也还有点光）
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    var supportsFilter = typeof ctx.filter === 'string'
+    if (supportsFilter) ctx.filter = 'blur(6px)'
+    ctx.globalAlpha = 0.9
+    ctx.drawImage(bloomCanvas, 0, 0, width, height)
+    ctx.restore()
+
     // 枯萎：整幅暗下去
     var VEIL = { lush: 0, dry: 0.18, wilting: 0.34, withered: 0.5, dead: 0.66 }
     var veil = VEIL[vitalityState] ?? 0
@@ -526,6 +547,32 @@
       ctx.fillStyle = 'rgba(6, 9, 12, ' + veil + ')'
       ctx.fillRect(0, 0, width, height)
     }
+  }
+
+  /** 手绘感的线：分成几段，每段的中点往法线方向抖一点，再随时间轻轻摆。 */
+  function wobbleLine(context, x1, y1, x2, y2, seed, t, amount) {
+    var dx = x2 - x1
+    var dy = y2 - y1
+    var length = Math.hypot(dx, dy) || 1
+    var nx = -dy / length
+    var ny = dx / length
+    var segments = length > 90 ? 4 : length > 40 ? 3 : 2
+    var points = [{ x: x1, y: y1 }]
+    for (var i = 1; i < segments; i++) {
+      var k = i / segments
+      var wobble = Math.sin(seed * 3.1 + i * 1.7) * amount + Math.sin(t / 2600 + seed + i) * amount * 0.35
+      points.push({ x: x1 + dx * k + nx * wobble, y: y1 + dy * k + ny * wobble })
+    }
+    points.push({ x: x2, y: y2 })
+    context.beginPath()
+    context.moveTo(points[0].x, points[0].y)
+    for (var j = 1; j < points.length - 1; j++) {
+      var mx = (points[j].x + points[j + 1].x) / 2
+      var my = (points[j].y + points[j + 1].y) / 2
+      context.quadraticCurveTo(points[j].x, points[j].y, mx, my)
+    }
+    context.lineTo(points[points.length - 1].x, points[points.length - 1].y)
+    context.stroke()
   }
 
   function hexToRgba(hex, alpha) {
