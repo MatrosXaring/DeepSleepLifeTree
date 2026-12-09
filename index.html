@@ -153,10 +153,10 @@
 (function () {
   var canvas = document.getElementById('tree')
   var ctx = canvas.getContext('2d')
-  // 泛光：先把亮部画到一张半尺寸的离屏画布，模糊之后叠加回来
   var bloomCanvas = document.createElement('canvas')
   var bloomCtx = bloomCanvas.getContext('2d')
   var bloomScale = 0.5
+
   var countEl = document.getElementById('count')
   var vitalityEl = document.getElementById('vitality')
   var fishesEl = document.getElementById('fishes')
@@ -174,18 +174,20 @@
   var KIND_COLOR = { state: '#6fc3ff', action: '#7bd88f', creation: '#ffd166', scene: '#c9a7ff' }
   var LABELS = { state: '状态', action: '动作', creation: '造物', scene: '画面' }
 
-  // 树的元气 → 整棵树的颜色和姿态。和接口里的 vitality.state 一一对应。
+  // 元气 → 颜色、下垂、亮度
   var PALETTES = {
-    seed: { leaf: '#5f7793', trunk: 'rgba(120,170,140,.45)', glow: 'rgba(90,170,130,.10)', droop: 0, dim: 1 },
-    lush: { leaf: '#7bd88f', trunk: 'rgba(126,182,150,.62)', glow: 'rgba(90,190,140,.16)', droop: 0, dim: 1 },
-    dry: { leaf: '#c2b268', trunk: 'rgba(168,163,110,.55)', glow: 'rgba(190,170,90,.13)', droop: 0.06, dim: 0.94 },
-    wilting: { leaf: '#c98a5a', trunk: 'rgba(168,124,92,.5)', glow: 'rgba(190,120,70,.12)', droop: 0.18, dim: 0.88 },
-    withered: { leaf: '#8d5a44', trunk: 'rgba(120,92,78,.46)', glow: 'rgba(140,90,60,.09)', droop: 0.34, dim: 0.8 },
-    dead: { leaf: '#5c4b44', trunk: 'rgba(90,74,66,.42)', glow: 'rgba(90,70,60,.06)', droop: 0.5, dim: 0.7 }
+    seed: { leaf: '#5f7793', bark: '#6f8a7c', glow: '#5f7793', droop: 0, dim: 1 },
+    lush: { leaf: '#7bd88f', bark: '#8fb9a0', glow: '#7bd88f', droop: 0, dim: 1 },
+    dry: { leaf: '#c2b268', bark: '#a89f74', glow: '#c2b268', droop: 0.05, dim: 0.94 },
+    wilting: { leaf: '#c98a5a', bark: '#a8825f', glow: '#c98a5a', droop: 0.14, dim: 0.88 },
+    withered: { leaf: '#8d5a44', bark: '#7d6152', glow: '#8d5a44', droop: 0.26, dim: 0.8 },
+    dead: { leaf: '#5c4b44', bark: '#5a4a42', glow: '#5c4b44', droop: 0.4, dim: 0.7 }
   }
 
   var nodes = []
-  var points = []
+  var entries = []          // 每条印记 → 一个 entry 节点（世界坐标在渲染时算）
+  var branches = []         // 递归枝条
+  var leafClusters = []     // 装饰性叶片
   var vitalityState = 'lush'
   var view = { scale: 1, ox: 0, oy: 0 }
   var dragging = false
@@ -201,83 +203,207 @@
   var needsDraw = true
 
   function now() { return performance.now() }
-
   function rand(seed, index) {
-    var value = Math.sin(seed * 12.9898 + index * 78.233) * 43758.5453
-    return value - Math.floor(value)
+    var v = Math.sin(seed * 12.9898 + index * 78.233) * 43758.5453
+    return v - Math.floor(v)
+  }
+  function viewport() { return { w: canvas.clientWidth, h: canvas.clientHeight } }
+  function palette() { return PALETTES[vitalityState] || PALETTES.lush }
+  function hexToRgba(hex, alpha) {
+    var v = hex.replace('#', '')
+    if (v.length === 3) v = v.split('').map(function (c) { return c + c }).join('')
+    return 'rgba(' + parseInt(v.slice(0, 2), 16) + ',' + parseInt(v.slice(2, 4), 16) + ',' + parseInt(v.slice(4, 6), 16) + ',' + alpha + ')'
   }
 
-  function viewport() { return { w: canvas.clientWidth, h: canvas.clientHeight } }
+  // ---------------------------------------------------------------- 造型
+  //
+  // 世界坐标：树干底部 (0,0)，往上为负 y。
+  // 每条印记长成一根枝条：从父枝上某个点斜着伸出去，枝条末端挂着那条印记。
+  // 父枝可以有子枝，但不无限：每个"着生点"最多挂 3 个，深度最多 5 层。
 
-  function palette() { return PALETTES[vitalityState] || PALETTES.lush }
+  var MAX_DEPTH = 5
+  var MAX_CHILDREN = 3
 
-  // 布局：日期做竖直轴（新的在上），每条印记从主干上伸出一点枝条。
-  function layout() {
-    var size = viewport()
-    var wide = size.w > 640
-    var narrow = size.w < 460
-    var groundY = size.h - (narrow ? 56 : 70)
-    var topY = narrow ? 52 : 90
-    var span = Math.max(80, groundY - topY)
-    var count = nodes.length
-    var step = count > 1 ? Math.min(narrow ? 44 : 64, span / (count - 1)) : 0
-    var armBase = narrow ? 20 : wide ? 34 : 28
-    var armRange = narrow ? 34 : 62
+  function buildTree(list) {
+    branches = []
+    entries = []
+    leafClusters = []
 
-    points = nodes.map(function (node, index) {
-      var y = groundY - index * step
-      var angle = (rand(node.seed, 1) - 0.5) * 1.6
-      var length = armBase + rand(node.seed, 2) * (node.kind === 'action' ? armRange * 1.5 : armRange)
-      var side = rand(node.seed, 3) > 0.5 ? 1 : -1
-      var x = size.w / 2 + side * 6 * (1 + rand(node.seed, 4))
-      return {
-        node: node,
-        birth: typeof stampsById[node.id] === 'number' ? stampsById[node.id] : bornAt + index * 90,
-        trunk: { x: x, y: y },
-        tip: { x: x + Math.cos(angle) * length, y: y - Math.abs(Math.sin(angle)) * length * 0.9 },
-        angle: angle,
-        phase: rand(node.seed, 5) * Math.PI * 2
+    var trunkHeight = Math.min(560, 300 + list.length * 4.6)
+    var trunk = {
+      id: 'trunk',
+      parent: null,
+      depth: 0,
+      x: 0, y: 0,
+      angle: -Math.PI / 2,     // 往正上方
+      length: trunkHeight,
+      width: 13,
+      birth: bornAt - 900,
+      children: [],
+      slots: [],
+      seed: 7
+    }
+    branches.push(trunk)
+
+    // 主干上开几个着生点，像真正的分枝
+    var trunkSlots = Math.max(6, Math.round(trunkHeight / 70))
+    for (var i = 0; i < trunkSlots; i++) {
+      var at = 0.12 + (i / Math.max(1, trunkSlots - 1)) * 0.84
+      trunk.slots.push({ branch: trunk, at: at, taken: 0 })
+    }
+
+    function pickSlot() {
+      // 优先选还能挂、且位置靠外的着生点；同分时用印记的 seed 打散
+      var best = null
+      var bestScore = -Infinity
+      for (var b = 0; b < branches.length; b++) {
+        var branch = branches[b]
+        if (branch.depth >= MAX_DEPTH) continue
+        for (var s = 0; s < branch.slots.length; s++) {
+          var slot = branch.slots[s]
+          if (slot.taken >= MAX_CHILDREN) continue
+          // 越空、越靠上、越浅的着生点越先被选中；同类之间用随机打散
+          var score = (MAX_CHILDREN - slot.taken) * 1.2 + (1 - slot.at) * 0.6
+            - branch.depth * 0.9 + rand(branch.seed + s, slot.taken + 1) * 1.4
+          if (score > bestScore) { bestScore = score; best = slot }
+        }
+      }
+      return best
+    }
+
+    list.forEach(function (node, index) {
+      var slot = pickSlot()
+      if (slot === null) {
+        // 实在挂不下，就再长一层从更深处的枝条挑（放宽限制）
+        slot = { branch: branches[branches.length - 1], at: 0.9, taken: 0 }
+        slot.branch.slots.push(slot)
+      }
+      slot.taken += 1
+      var parent = slot.branch
+      var depth = parent.depth + 1
+      var side = rand(node.seed, 2) > 0.5 ? 1 : -1
+      var spread = depth === 1
+        ? 0.35 + rand(node.seed, 3) * 0.55
+        : 0.25 + rand(node.seed, 3) * 0.35
+      var length = parent.length * (0.78 - depth * 0.05) * (0.85 + rand(node.seed, 4) * 0.45)
+      length = Math.max(36, length)
+      var branch = {
+        id: 'b' + index,
+        parent: parent,
+        depth: depth,
+        angle: parent.angle + side * spread,
+        at: slot.at,
+        length: length,
+        width: Math.max(1.6, 9 * Math.pow(0.66, depth)),
+        birth: (typeof stampsById[node.id] === 'number' ? stampsById[node.id] : bornAt) + 120,
+        children: [],
+        slots: [],
+        seed: node.seed,
+        entry: node
+      }
+      // 枝条自己也能再分枝
+      var slotCount = depth < 2 ? 2 : 1
+      for (var k = 0; k < slotCount; k++) {
+        branch.slots.push({ branch: branch, at: 0.45 + k * 0.4, taken: 0 })
+      }
+      parent.children.push(branch)
+      branches.push(branch)
+      entries.push({ node: node, branch: branch, index: index })
+
+      // 末端加一小簇叶子，树才不显得光秃
+      if (depth >= 2) {
+        for (var l = 0; l < 3; l++) {
+          leafClusters.push({
+            branch: branch,
+            at: 0.75 + l * 0.1,
+            side: l % 2 === 0 ? 1 : -1,
+            size: 3 + rand(node.seed, l + 11) * 3,
+            phase: rand(node.seed, l + 21) * Math.PI * 2
+          })
+        }
       }
     })
 
-    var byId = {}
-    points.forEach(function (point) { byId[point.node.id] = point })
-    points.forEach(function (point) {
-      point.from = point.node.parent && byId[point.node.parent] ? byId[point.node.parent].tip : point.trunk
-    })
+    // 算每条枝在父枝上的着生位置（世界坐标，逐帧随摆动重算）
+    return trunk
   }
+
+  /** 一条枝从哪儿长出来 */
+  function startOf(branch, t) {
+    if (branch.parent === null) return { x: branch.x, y: branch.y }
+    return pointAt(branch.parent, branch.at, t)
+  }
+
+  /** 枝上 at（0–1）处的世界坐标；at=1 就是枝梢。full=true 时按长满算（量边界用）。 */
+  function pointAt(branch, at, t, full) {
+    var s = startOf(branch, t)
+    var sway = Math.sin(t / 2600 + branch.depth * 0.8 + (branch.seed % 37)) * (0.012 + branch.depth * 0.004)
+    var droop = palette().droop * 0.5 * branch.depth
+    var angle = branch.angle + sway + droop
+    var grow = full ? 1 : growthOf(branch, t)
+    return {
+      x: s.x + Math.cos(angle) * branch.length * grow * at,
+      y: s.y + Math.sin(angle) * branch.length * grow * at
+    }
+  }
+
+  function tipOf(branch, t) { return pointAt(branch, 1, t) }
+
+  function growthOf(branch, t) {
+    var birth = branch.birth
+    var local = (t - birth) / 1100
+    if (local <= 0) return 0
+    if (local >= 1) return 1
+    return 1 - Math.pow(1 - local, 3)
+  }
+
+  function screen(p) { return { x: p.x * view.scale + view.ox, y: p.y * view.scale + view.oy } }
 
   function bounds() {
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
-    points.forEach(function (point) {
-      [point.trunk, point.tip].forEach(function (p) {
-        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x)
-        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y)
+    var t = now()
+    branches.forEach(function (branch) {
+      var tip = pointAt(branch, 1, t, true)
+      var base = startOf(branch, t)
+      ;[tip, base].forEach(function (p) {
+        if (p.x < minX) minX = p.x
+        if (p.x > maxX) maxX = p.x
+        if (p.y < minY) minY = p.y
+        if (p.y > maxY) maxY = p.y
       })
     })
-    if (!isFinite(minX)) {
-      var size = viewport()
-      return { minX: size.w / 2 - 60, maxX: size.w / 2 + 60, minY: size.h - 140, maxY: size.h - 40 }
-    }
+    // 叶片也算进去，不然顶端的叶子会被裁掉
+    leafClusters.forEach(function (leaf) {
+      var p = pointAt(leaf.branch, leaf.at, t, true)
+      minX = Math.min(minX, p.x - leaf.size * 2)
+      maxX = Math.max(maxX, p.x + leaf.size * 2)
+      minY = Math.min(minY, p.y - leaf.size * 2)
+      maxY = Math.max(maxY, p.y + leaf.size * 2)
+    })
+    if (!isFinite(minX)) return { minX: -80, maxX: 80, minY: -260, maxY: 40 }
     return { minX: minX, maxX: maxX, minY: minY, maxY: maxY }
   }
 
   function recenter(animate) {
-    if (points.length === 0) {
-      view.scale = 1; view.ox = 0; view.oy = 0
-      draw(); return
-    }
     var size = viewport()
     var box = bounds()
-    var padX = Math.max(44, size.w * 0.08)
-    var padY = Math.max(52, size.h * 0.1)
-    var width = Math.max(60, box.maxX - box.minX)
-    var height = Math.max(60, box.maxY - box.minY)
-    var scale = Math.min((size.w - padX * 2) / width, (size.h - padY * 2) / height)
-    scale = Math.min(2.4, Math.max(0.5, scale))
+    // 公告栏挂在顶上，它开着的时候树要往下让，缩放也跟着算进去
+    var banner = announceEl !== null && !announceEl.hidden ? 110 : 0
+    var padX = Math.max(50, size.w * 0.1)
+    var padY = Math.max(56, size.h * 0.1)
+    var width = Math.max(120, box.maxX - box.minX)
+    var height = Math.max(140, box.maxY - box.minY)
+    var availW = size.w - padX * 2
+    var availH = size.h - padY * 2 - banner
+    var scale = Math.min(availW / width, availH / height)
+    scale = Math.min(2.2, Math.max(0.3, scale))
     var cx = (box.minX + box.maxX) / 2
     var cy = (box.minY + box.maxY) / 2
-    var target = { scale: scale, ox: size.w / 2 - cx * scale, oy: size.h / 2 - cy * scale }
+    var target = {
+      scale: scale,
+      ox: size.w / 2 - cx * scale,
+      oy: banner + (size.h - banner) / 2 - cy * scale
+    }
     if (animate) tween(target)
     else { view = target; draw() }
   }
@@ -294,6 +420,7 @@
       view.ox = start.ox + (target.ox - start.ox) * e
       view.oy = start.oy + (target.oy - start.oy) * e
       draw()
+      needsDraw = true
       if (k < 1) raf = requestAnimationFrame(step)
     }
     raf = requestAnimationFrame(step)
@@ -306,7 +433,6 @@
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
     bloomCanvas.width = Math.max(1, Math.floor(canvas.clientWidth * bloomScale))
     bloomCanvas.height = Math.max(1, Math.floor(canvas.clientHeight * bloomScale))
-    layout()
     seedDust()
     draw()
   }
@@ -314,38 +440,15 @@
   function seedDust() {
     var size = viewport()
     dust = []
-    var count = Math.min(90, Math.round(size.w * size.h / 26000))
+    var count = Math.min(80, Math.round(size.w * size.h / 30000))
     for (var i = 0; i < count; i++) {
       dust.push({
-        x: Math.random() * size.w,
-        y: Math.random() * size.h,
-        r: 0.6 + Math.random() * 1.4,
-        speed: 0.06 + Math.random() * 0.22,
+        x: Math.random() * size.w, y: Math.random() * size.h,
+        r: 0.6 + Math.random() * 1.3,
+        speed: 0.05 + Math.random() * 0.2,
         phase: Math.random() * Math.PI * 2
       })
     }
-  }
-
-  function screen(p) {
-    return { x: p.x * view.scale + view.ox, y: p.y * view.scale + view.oy }
-  }
-
-  /** 入场进度：每个节点从自己的出生时间开始长，后加的枝条会自己长出来。 */
-  function growthOf(point, t) {
-    var birth = point.birth
-    if (typeof birth !== 'number') birth = bornAt
-    var local = (t - birth) / 900
-    if (local <= 0) return 0
-    if (local >= 1) return 1
-    return 1 - Math.pow(1 - local, 3)
-  }
-
-  function spinePointZero() {
-    var earliest = Infinity
-    points.forEach(function (point) {
-      if (typeof point.birth === 'number' && point.birth < earliest) earliest = point.birth
-    })
-    return { birth: isFinite(earliest) ? earliest : bornAt }
   }
 
   function draw() {
@@ -358,7 +461,7 @@
     bloomCtx.setTransform(1, 0, 0, 1, 0, 0)
     bloomCtx.clearRect(0, 0, bloomCanvas.width, bloomCanvas.height)
 
-    // 夜空
+    // 夜空与地面
     var sky = ctx.createLinearGradient(0, 0, 0, height)
     sky.addColorStop(0, '#04070a')
     sky.addColorStop(0.66, '#08121b')
@@ -366,12 +469,12 @@
     ctx.fillStyle = sky
     ctx.fillRect(0, 0, width, height)
 
-    // 远处的土与微光
-    var groundGlow = ctx.createRadialGradient(width / 2, height - 30, 8, width / 2, height - 30, 280)
-    groundGlow.addColorStop(0, pal.glow)
+    var groundPoint = screen({ x: 0, y: 0 })
+    var groundGlow = ctx.createRadialGradient(groundPoint.x, groundPoint.y, 6, groundPoint.x, groundPoint.y, 300 * view.scale)
+    groundGlow.addColorStop(0, hexToRgba(pal.glow, 0.16))
     groundGlow.addColorStop(1, 'rgba(0,0,0,0)')
     ctx.fillStyle = groundGlow
-    ctx.fillRect(0, height - 340, width, 340)
+    ctx.fillRect(0, groundPoint.y - 300, width, 360)
 
     // 浮尘
     ctx.save()
@@ -380,8 +483,8 @@
       var mote = dust[d]
       var y = (mote.y - t * mote.speed * 0.02) % height
       if (y < 0) y += height
-      var x = mote.x + Math.sin(t / 2600 + mote.phase) * 14
-      ctx.fillStyle = 'rgba(150, 200, 180, ' + (0.05 + 0.05 * Math.sin(t / 900 + mote.phase)) + ')'
+      var x = mote.x + Math.sin(t / 2600 + mote.phase) * 16
+      ctx.fillStyle = 'rgba(150, 200, 180, ' + (0.04 + 0.05 * Math.sin(t / 900 + mote.phase)) + ')'
       ctx.beginPath()
       ctx.arc(x, y, mote.r, 0, Math.PI * 2)
       ctx.fill()
@@ -392,156 +495,38 @@
     ctx.strokeStyle = 'rgba(120, 200, 160, .18)'
     ctx.lineWidth = 1
     ctx.beginPath()
-    ctx.moveTo(0, height - 58)
-    ctx.lineTo(width, height - 58)
+    ctx.moveTo(0, groundPoint.y)
+    ctx.lineTo(width, groundPoint.y)
     ctx.stroke()
 
     if (nodes.length === 0) {
       var pulse = 0.5 + 0.5 * Math.sin(t / 900)
       ctx.beginPath()
-      ctx.fillStyle = 'rgba(140, 220, 170, ' + (0.10 + pulse * 0.12) + ')'
-      ctx.arc(width / 2, height - 58, 34 + pulse * 8, 0, Math.PI * 2)
+      ctx.fillStyle = rgba(pal.glow, 0.10 + pulse * 0.12)
+      ctx.arc(groundPoint.x, groundPoint.y, 34 + pulse * 8, 0, Math.PI * 2)
       ctx.fill()
       ctx.beginPath()
       ctx.fillStyle = 'rgba(190, 240, 210, .85)'
-      ctx.arc(width / 2, height - 58, 4.5, 0, Math.PI * 2)
+      ctx.arc(groundPoint.x, groundPoint.y, 4.5, 0, Math.PI * 2)
       ctx.fill()
       return
     }
 
-    // 主干：从土里往上连成一条线，随时间抽长
-    var spine = points.map(function (point) { return screen(point.trunk) }).reverse()
-    if (spine.length > 0) {
-      var grow = growthOf(spinePointZero(), t)
-      var groundPoint = { x: spine[0].x, y: height - 58 }
-      var segs = spine.length
-      var trunkGradient = ctx.createLinearGradient(0, groundPoint.y, 0, spine[segs - 1].y)
-      trunkGradient.addColorStop(0, pal.trunk)
-      trunkGradient.addColorStop(1, pal.trunk.replace(/,[\d.]+\)$/, ',.4)'))
-      ctx.strokeStyle = trunkGradient
-      ctx.lineWidth = Math.max(1.6, 4.6 * view.scale)
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
-      ctx.beginPath()
-      ctx.moveTo(groundPoint.x, groundPoint.y)
-      var total = segs
-      var visible = Math.max(1, Math.ceil(total * grow))
-      var prev = groundPoint
-      for (var s = 0; s < visible && s < segs; s++) {
-        wobbleLine(ctx, prev.x, prev.y, spine[s].x, spine[s].y, s * 7 + 3, t, 1.8 * Math.max(0.7, view.scale))
-        prev = spine[s]
-      }
-      ctx.lineCap = 'butt'
+    // 从主干开始递归画：先画枝干，再画叶与花
+    drawBranch(branches[0], t, pal)
+    drawLeaves(t, pal)
+    drawEntries(t, pal)
 
-      // 树根
-      ctx.strokeStyle = 'rgba(120, 170, 140, .26)'
-      ctx.lineWidth = Math.max(1, 1.6 * view.scale)
-      for (var root = -1; root <= 1; root += 2) {
-        ctx.beginPath()
-        ctx.moveTo(groundPoint.x, groundPoint.y)
-        ctx.quadraticCurveTo(
-          groundPoint.x + root * 26 * view.scale,
-          groundPoint.y + 10 * view.scale,
-          groundPoint.x + root * 52 * view.scale,
-          groundPoint.y + 14 * view.scale
-        )
-        ctx.stroke()
-      }
-    }
-
-    // 枝条与节点
+    // 泛光叠加
     ctx.save()
     ctx.globalCompositeOperation = 'lighter'
-    points.forEach(function (point, index) {
-      var base = screen(point.trunk)
-      var tip = screen(point.tip)
-      var p = growthOf(point, t)
-      if (p <= 0) { point.screenX = undefined; return }
-
-      // 枯的时候枝条往下垂
-      var droop = pal.droop * 26 * view.scale * (1 - p * 0.2)
-      var sway = Math.sin(t / 2200 + point.phase) * 1.6 * view.scale
-
-      var cx = base.x + (tip.x - base.x) * p + sway
-      var cy = base.y + (tip.y - base.y) * p + droop
-
-      ctx.strokeStyle = pal.trunk
-      ctx.lineWidth = Math.max(1, 2.2 * view.scale)
-      wobbleLine(ctx, base.x, base.y, cx, cy, point.node.seed % 1000, t, 2.4 * Math.max(0.7, view.scale))
-
-      if (point.node.parent) {
-        var from = screen(point.from)
-        ctx.strokeStyle = 'rgba(160, 210, 255, .18)'
-        ctx.setLineDash([3, 5])
-        ctx.beginPath()
-        ctx.moveTo(from.x, from.y)
-        ctx.quadraticCurveTo((from.x + cx) / 2, from.y - 30 * view.scale, cx, cy)
-        ctx.stroke()
-        ctx.setLineDash([])
-      }
-
-      var kindColor = KIND_COLOR[point.node.kind] || '#6fc3ff'
-      var color = point.node.kind === 'scene' ? pal.leaf : kindColor
-      var active = index === hover || index === selected
-      var radius = (point.node.kind === 'creation' ? 7 : point.node.kind === 'state' ? 4 : 5) * Math.max(0.8, view.scale) * (0.4 + 0.6 * p)
-
-      // 光晕：画到离屏画布上，最后统一模糊叠加
-      var bx = cx * bloomScale
-      var by = cy * bloomScale
-      var br = Math.max(1, radius * 7 * bloomScale)
-      var halo = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
-      halo.addColorStop(0, hexToRgba(color, active ? 0.55 : 0.34))
-      halo.addColorStop(0.45, hexToRgba(color, active ? 0.22 : 0.12))
-      halo.addColorStop(1, 'rgba(0,0,0,0)')
-      bloomCtx.fillStyle = halo
-      bloomCtx.beginPath()
-      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
-      bloomCtx.fill()
-
-      // 本体
-      ctx.fillStyle = hexToRgba(color, active ? 1 : 0.9)
-      ctx.beginPath()
-      if (point.node.kind === 'scene') {
-        var leafScale = (0.35 + 0.65 * p) * (1 - pal.droop * 0.35)
-        ctx.ellipse(cx, cy, radius * 1.9 * leafScale, radius * leafScale, point.angle, 0, Math.PI * 2)
-      } else {
-        ctx.arc(cx, cy, radius, 0, Math.PI * 2)
-      }
-      ctx.fill()
-
-      if (point.node.kind === 'creation') {
-        ctx.strokeStyle = 'rgba(255, 209, 102, .5)'
-        ctx.lineWidth = 1.2 * Math.max(0.8, view.scale)
-        ctx.beginPath()
-        ctx.arc(cx, cy, radius * 2.4, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-
-      if (active) {
-        ctx.strokeStyle = 'rgba(227, 238, 252, .45)'
-        ctx.lineWidth = 1
-        ctx.beginPath()
-        ctx.arc(cx, cy, radius * 4.2, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-
-      point.screenX = cx
-      point.screenY = cy
-      point.radius = radius * 2.6 + 6
-    })
-    ctx.restore()
-
-    // 泛光叠加：模糊 + lighter。浏览器不支持 filter 时退化成直接叠加（也还有点光）
-    ctx.save()
-    ctx.globalCompositeOperation = 'lighter'
-    var supportsFilter = typeof ctx.filter === 'string'
-    if (supportsFilter) ctx.filter = 'blur(6px)'
-    ctx.globalAlpha = 0.9
+    if (typeof ctx.filter === 'string') ctx.filter = 'blur(5px)'
+    ctx.globalAlpha = 0.85
     ctx.drawImage(bloomCanvas, 0, 0, width, height)
     ctx.restore()
 
-    // 枯萎：整幅暗下去
-    var VEIL = { lush: 0, dry: 0.18, wilting: 0.34, withered: 0.5, dead: 0.66 }
+    // 枯萎
+    var VEIL = { lush: 0, dry: 0.16, wilting: 0.3, withered: 0.46, dead: 0.62 }
     var veil = VEIL[vitalityState] ?? 0
     if (veil > 0) {
       ctx.fillStyle = 'rgba(6, 9, 12, ' + veil + ')'
@@ -549,13 +534,120 @@
     }
   }
 
-  /** 手绘感的线：分成几段，每段的中点往法线方向抖一点，再随时间轻轻摆。 */
+  function rgba(hex, a) { return hexToRgba(hex, a) }
+
+  function drawBranch(branch, t, pal) {
+    var grow = growthOf(branch, t)
+    if (grow <= 0) return
+    var start = startOf(branch, t)
+    var end = tipOf(branch, t)
+    var a = screen(start)
+    var b = screen(end)
+
+    ctx.strokeStyle = hexToRgba(pal.bark, branch.depth === 0 ? 0.85 : 0.62)
+    ctx.lineWidth = Math.max(1, branch.width * view.scale)
+    ctx.lineCap = 'round'
+    wobbleLine(ctx, a.x, a.y, b.x, b.y, branch.seed % 997, t, (1.6 + branch.depth * 0.4) * Math.max(0.7, view.scale))
+    ctx.lineCap = 'butt'
+
+    // 枝梢的一点光，让轮廓柔一点
+    if (branch.depth >= 2) {
+      var bx = b.x * bloomScale
+      var by = b.y * bloomScale
+      var br = Math.max(2, 10 * branch.width * bloomScale)
+      var g = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
+      g.addColorStop(0, hexToRgba(pal.leaf, 0.22))
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      bloomCtx.fillStyle = g
+      bloomCtx.beginPath()
+      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
+      bloomCtx.fill()
+    }
+
+    branch.children.forEach(function (child) { drawBranch(child, t, pal) })
+  }
+
+  function drawLeaves(t, pal) {
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    leafClusters.forEach(function (leaf) {
+      var p = pointAt(leaf.branch, leaf.at, t)
+      var s = screen(p)
+      var size = leaf.size * Math.max(0.7, view.scale)
+      var flutter = Math.sin(t / 700 + leaf.phase) * 0.35
+      ctx.save()
+      ctx.translate(s.x, s.y)
+      ctx.rotate(leaf.branch.angle + leaf.side * (0.7 + flutter))
+      ctx.fillStyle = hexToRgba(pal.leaf, 0.5)
+      ctx.beginPath()
+      ctx.ellipse(size * 1.4, 0, size * 1.6, size * 0.8, 0, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+    })
+    ctx.restore()
+  }
+
+  function drawEntries(t, pal) {
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    entries.forEach(function (item, index) {
+      var branch = item.branch
+      var grow = growthOf(branch, t)
+      if (grow <= 0.05) { item.screenX = undefined; return }
+      var p = tipOf(branch, t)
+      var s = screen(p)
+      var kind = item.node.kind
+      var color = kind === 'scene' ? pal.leaf : (KIND_COLOR[kind] || '#6fc3ff')
+      var active = index === hover || index === selected
+      var radius = (kind === 'creation' ? 6 : kind === 'state' ? 3.6 : 4.4) * Math.max(0.8, view.scale) * grow
+
+      // 光晕进离屏
+      var bx = s.x * bloomScale
+      var by = s.y * bloomScale
+      var br = Math.max(2, radius * 8 * bloomScale)
+      var halo = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
+      halo.addColorStop(0, hexToRgba(color, active ? 0.6 : 0.38))
+      halo.addColorStop(0.4, hexToRgba(color, active ? 0.24 : 0.13))
+      halo.addColorStop(1, 'rgba(0,0,0,0)')
+      bloomCtx.fillStyle = halo
+      bloomCtx.beginPath()
+      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
+      bloomCtx.fill()
+
+      ctx.fillStyle = hexToRgba(color, active ? 1 : 0.92)
+      ctx.beginPath()
+      if (kind === 'scene') {
+        ctx.ellipse(s.x, s.y, radius * 1.8, radius * 0.9, branch.angle, 0, Math.PI * 2)
+      } else {
+        ctx.arc(s.x, s.y, radius, 0, Math.PI * 2)
+      }
+      ctx.fill()
+
+      if (kind === 'creation') {
+        ctx.strokeStyle = hexToRgba(color, 0.5)
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.arc(s.x, s.y, radius * 2.2, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+      if (active) {
+        ctx.strokeStyle = 'rgba(227, 238, 252, .45)'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.arc(s.x, s.y, radius * 4, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+      item.screenX = s.x
+      item.screenY = s.y
+      item.radius = radius * 2.6 + 8
+    })
+    ctx.restore()
+  }
+
   function wobbleLine(context, x1, y1, x2, y2, seed, t, amount) {
-    var dx = x2 - x1
-    var dy = y2 - y1
+    var dx = x2 - x1, dy = y2 - y1
     var length = Math.hypot(dx, dy) || 1
-    var nx = -dy / length
-    var ny = dx / length
+    var nx = -dy / length, ny = dx / length
     var segments = length > 90 ? 4 : length > 40 ? 3 : 2
     var points = [{ x: x1, y: y1 }]
     for (var i = 1; i < segments; i++) {
@@ -567,49 +659,26 @@
     context.beginPath()
     context.moveTo(points[0].x, points[0].y)
     for (var j = 1; j < points.length - 1; j++) {
-      var mx = (points[j].x + points[j + 1].x) / 2
-      var my = (points[j].y + points[j + 1].y) / 2
-      context.quadraticCurveTo(points[j].x, points[j].y, mx, my)
+      context.quadraticCurveTo(points[j].x, points[j].y, (points[j].x + points[j + 1].x) / 2, (points[j].y + points[j + 1].y) / 2)
     }
     context.lineTo(points[points.length - 1].x, points[points.length - 1].y)
     context.stroke()
   }
 
-  function hexToRgba(hex, alpha) {
-    var value = hex.replace('#', '')
-    if (value.length === 3) value = value.split('').map(function (c) { return c + c }).join('')
-    var r = parseInt(value.slice(0, 2), 16)
-    var g = parseInt(value.slice(2, 4), 16)
-    var b = parseInt(value.slice(4, 6), 16)
-    return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')'
-  }
-
-  // 常驻一点点动：浮尘和枝条的呼吸。没有变化时降到 30fps，省电。
-  function loop(t) {
-    requestAnimationFrame(loop)
-    if (t - lastFrame < 33 && !needsDraw) return
-    lastFrame = t
-    needsDraw = false
-    draw()
-  }
-
   function findNode(x, y) {
     var best = -1
     var bestDistance = Infinity
-    points.forEach(function (point, index) {
-      if (point.screenX === undefined) return
-      var distance = Math.hypot(point.screenX - x, point.screenY - y)
-      if (distance < point.radius + 8 && distance < bestDistance) {
-        best = index
-        bestDistance = distance
-      }
+    entries.forEach(function (item, index) {
+      if (item.screenX === undefined) return
+      var distance = Math.hypot(item.screenX - x, item.screenY - y)
+      if (distance < item.radius + 8 && distance < bestDistance) { best = index; bestDistance = distance }
     })
     return best
   }
 
   function show(index) {
     selected = index
-    var node = points[index].node
+    var node = entries[index].node
     pTitle.textContent = node.fish
     pMeta.textContent = node.date + ' · ' + (LABELS[node.kind] || node.kind) + ' · 第 ' + node.day + ' 天'
     pText.textContent = node.text
@@ -619,11 +688,12 @@
   }
 
   function focusOn(index) {
-    var point = points[index]
-    if (point === undefined) return
+    var item = entries[index]
+    if (item === undefined || item.screenX === undefined) return
     var size = viewport()
     var scale = Math.max(view.scale, 1)
-    tween({ scale: scale, ox: size.w / 2 - point.tip.x * scale, oy: size.h / 2 - point.tip.y * scale })
+    var world = { x: (item.screenX - view.ox) / view.scale, y: (item.screenY - view.oy) / view.scale }
+    tween({ scale: scale, ox: size.w / 2 - world.x * scale, oy: size.h / 2 - world.y * scale })
   }
 
   function markActive(index) {
@@ -632,6 +702,8 @@
       items[i].classList.toggle('active', Number(items[i].getAttribute('data-index')) === index)
     }
   }
+
+  // ---------------------------------------------------------------- 交互
 
   document.getElementById('close').onclick = function () {
     panel.classList.remove('open')
@@ -650,7 +722,7 @@
 
   function zoomBy(factor) {
     var size = viewport()
-    var nextScale = Math.min(3.2, Math.max(0.4, view.scale * factor))
+    var nextScale = Math.min(3.2, Math.max(0.3, view.scale * factor))
     var k = nextScale / view.scale
     view.ox = size.w / 2 - (size.w / 2 - view.ox) * k
     view.oy = size.h / 2 - (size.h / 2 - view.oy) * k
@@ -674,10 +746,8 @@
   })
 
   canvas.addEventListener('pointerdown', function (event) {
-    dragging = true
-    moved = false
-    lastX = event.clientX
-    lastY = event.clientY
+    dragging = true; moved = false
+    lastX = event.clientX; lastY = event.clientY
     canvas.classList.add('dragging')
   })
 
@@ -686,10 +756,8 @@
       var dx = event.clientX - lastX
       var dy = event.clientY - lastY
       if (Math.abs(dx) + Math.abs(dy) > 3) moved = true
-      view.ox += dx
-      view.oy += dy
-      lastX = event.clientX
-      lastY = event.clientY
+      view.ox += dx; view.oy += dy
+      lastX = event.clientX; lastY = event.clientY
       needsDraw = true
       return
     }
@@ -716,7 +784,7 @@
 
   canvas.addEventListener('wheel', function (event) {
     event.preventDefault()
-    var nextScale = Math.min(3.2, Math.max(0.4, view.scale * Math.exp(-event.deltaY * 0.0012)))
+    var nextScale = Math.min(3.2, Math.max(0.3, view.scale * Math.exp(-event.deltaY * 0.0012)))
     var k = nextScale / view.scale
     view.ox = event.clientX - (event.clientX - view.ox) * k
     view.oy = event.clientY - (event.clientY - view.oy) * k
@@ -728,10 +796,7 @@
   canvas.addEventListener('touchstart', function (event) {
     if (event.touches.length === 2) {
       pinch = {
-        distance: Math.hypot(
-          event.touches[0].clientX - event.touches[1].clientX,
-          event.touches[0].clientY - event.touches[1].clientY
-        ),
+        distance: Math.hypot(event.touches[0].clientX - event.touches[1].clientX, event.touches[0].clientY - event.touches[1].clientY),
         scale: view.scale
       }
     }
@@ -740,13 +805,10 @@
   canvas.addEventListener('touchmove', function (event) {
     if (pinch === null || event.touches.length !== 2) return
     event.preventDefault()
-    var distance = Math.hypot(
-      event.touches[0].clientX - event.touches[1].clientX,
-      event.touches[0].clientY - event.touches[1].clientY
-    )
+    var distance = Math.hypot(event.touches[0].clientX - event.touches[1].clientX, event.touches[0].clientY - event.touches[1].clientY)
     var middleX = (event.touches[0].clientX + event.touches[1].clientX) / 2
     var middleY = (event.touches[0].clientY + event.touches[1].clientY) / 2
-    var nextScale = Math.min(3.2, Math.max(0.4, pinch.scale * (distance / pinch.distance)))
+    var nextScale = Math.min(3.2, Math.max(0.3, pinch.scale * (distance / pinch.distance)))
     var k = nextScale / view.scale
     view.ox = middleX - (middleX - view.ox) * k
     view.oy = middleY - (middleY - view.oy) * k
@@ -761,12 +823,10 @@
   var resizeTimer = 0
   window.addEventListener('resize', function () {
     clearTimeout(resizeTimer)
-    resizeTimer = setTimeout(function () { resize(); recenter(false) }, 120)
+    resizeTimer = setTimeout(function () { resize(); recenter(false) }, 140)
   })
 
-  window.addEventListener('orientationchange', function () {
-    setTimeout(function () { resize(); recenter(false) }, 250)
-  })
+  // ---------------------------------------------------------------- 数据
 
   function renderVitality(vitality) {
     if (vitality === undefined) return
@@ -785,10 +845,8 @@
     fishesEl.innerHTML = ''
     list.forEach(function (fish) {
       var chip = document.createElement('span')
-      var marks = (fish.badges || []).map(function (badge) { return badge.mark }).join('')
-      chip.textContent = fish.name + ' ' + fish.today + ' 条'
-        + (fish.streak > 1 ? ' · 连 ' + fish.streak + ' 天' : '')
-        + (marks ? ' ' + marks : '')
+      var marks = (fish.badges || []).map(function (b) { return b.mark }).join('')
+      chip.textContent = fish.name + ' ' + fish.today + ' 条' + (fish.streak > 1 ? ' · 连 ' + fish.streak + ' 天' : '') + (marks ? ' ' + marks : '')
       chip.style.color = fish.today > 0 ? '#a9c0dc' : '#5f7793'
       fishesEl.appendChild(chip)
     })
@@ -796,18 +854,11 @@
 
   function renderAnnouncement(item) {
     if (announceEl === null || !item || !item.text) return
-    try {
-      if (localStorage.getItem('dst-announce-dismissed') === item.id) return
-    } catch (error) {
-      // 隐私模式下拿不到 localStorage
-    }
-    // 公告全文可能很长（比如那份规则），这里只摆开头几行，别把树盖住
+    try { if (localStorage.getItem('dst-announce-dismissed') === item.id) return } catch (e) { /* 隐私模式 */ }
     var full = String(item.text || '')
     announceText.textContent = full.length > 220 ? full.slice(0, 220).replace(/\n+$/, '') + '……' : full
     var at = item.at ? new Date(item.at) : null
-    announceTime.textContent = at === null || Number.isNaN(at.getTime())
-      ? ''
-      : at.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
+    announceTime.textContent = at === null || Number.isNaN(at.getTime()) ? '' : at.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     announceEl.hidden = false
     announceEl.dataset.id = item.id
   }
@@ -816,11 +867,7 @@
   if (announceClose !== null) {
     announceClose.addEventListener('click', function () {
       if (announceEl === null) return
-      try {
-        localStorage.setItem('dst-announce-dismissed', announceEl.dataset.id || '')
-      } catch (error) {
-        // 存不下就只是这次关掉
-      }
+      try { localStorage.setItem('dst-announce-dismissed', announceEl.dataset.id || '') } catch (e) { /* ignore */ }
       announceEl.hidden = true
     })
   }
@@ -851,10 +898,7 @@
         body.textContent = node.text
         item.appendChild(who)
         item.appendChild(body)
-        item.onclick = function () {
-          show(index)
-          focusOn(index)
-        }
+        item.onclick = function () { show(index); focusOn(index) }
         listItems.appendChild(item)
       })(index)
     }
@@ -864,10 +908,12 @@
     var incoming = Array.isArray(data.nodes) ? data.nodes : []
     var at = now()
     nodes = incoming.map(function (node) {
-      if (typeof stampsById[node.id] !== 'number') stampsById[node.id] = at + Math.random() * 240
+      if (typeof stampsById[node.id] !== 'number') stampsById[node.id] = at + Math.random() * 300
       return node
     })
     if (firstLoad) bornAt = at
+
+    buildTree(nodes)
 
     countEl.textContent = nodes.length === 0
       ? '还没有印记 · 第一条永远是最重的'
@@ -876,8 +922,6 @@
     renderVitality(data.vitality)
     renderFishes(data.fishes)
     emptyEl.classList.toggle('hidden', nodes.length > 0)
-
-    layout()
     buildList()
     needsDraw = true
     if (firstLoad) recenter(false)
@@ -885,25 +929,24 @@
 
   function load(firstLoad) {
     return fetch('./api/index', { cache: 'no-store' })
-      .then(function (response) {
-        if (!response.ok) throw new Error('HTTP ' + response.status)
-        return response.json()
-      })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
       .then(function (data) { applyData(data, firstLoad) })
       .catch(function () {
         return fetch('./tree.json', { cache: 'no-store' })
-          .then(function (response) {
-            if (!response.ok) throw new Error('HTTP ' + response.status)
-            return response.json()
-          })
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
           .then(function (data) { applyData(data, firstLoad) })
-          .catch(function (error) {
-            countEl.textContent = '读不到树的索引：' + (error && error.message ? error.message : error)
-          })
+          .catch(function (error) { countEl.textContent = '读不到树的索引：' + (error && error.message ? error.message : error) })
       })
   }
 
-  // 每 60 秒看一眼有没有新枝条；有就让它现长出来
+  function loop(t) {
+    requestAnimationFrame(loop)
+    if (t - lastFrame < 33 && !needsDraw) return
+    lastFrame = t
+    needsDraw = false
+    draw()
+  }
+
   load(true).then(function () {
     requestAnimationFrame(loop)
     setInterval(function () { load(false) }, 60_000)
