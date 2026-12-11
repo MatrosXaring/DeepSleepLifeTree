@@ -214,22 +214,86 @@
     if (v.length === 3) v = v.split('').map(function (c) { return c + c }).join('')
     return 'rgba(' + parseInt(v.slice(0, 2), 16) + ',' + parseInt(v.slice(2, 4), 16) + ',' + parseInt(v.slice(4, 6), 16) + ',' + alpha + ')'
   }
+  function withAlpha(color, alpha) {
+    if (color.charAt(0) === '#') return hexToRgba(color, alpha)
+    return color.replace('rgb(', 'rgba(').replace(/\)$/, ',' + alpha + ')')
+  }
+  function hslToRgb(h, s, l) {
+    h = (((h % 360) + 360) % 360) / 360
+    var q = l < 0.5 ? l * (1 + s) : l + s - l * s
+    var p = 2 * l - q
+    function chan(t) {
+      if (t < 0) t += 1
+      if (t > 1) t -= 1
+      if (t < 1 / 6) return p + (q - p) * 6 * t
+      if (t < 1 / 2) return q
+      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
+      return p
+    }
+    return [Math.round(chan(h + 1 / 3) * 255), Math.round(chan(h) * 255), Math.round(chan(h - 1 / 3) * 255)]
+  }
+  function mixRgb(hex, rgb, k) {
+    var v = hex.replace('#', '')
+    if (v.length === 3) v = v.split('').map(function (c) { return c + c }).join('')
+    var r = parseInt(v.slice(0, 2), 16), g = parseInt(v.slice(2, 4), 16), b = parseInt(v.slice(4, 6), 16)
+    return 'rgb(' + Math.round(r + (rgb[0] - r) * k) + ',' + Math.round(g + (rgb[1] - g) * k) + ',' + Math.round(b + (rgb[2] - b) * k) + ')'
+  }
 
   // ---------------------------------------------------------------- 造型
   //
   // 世界坐标：树干底部 (0,0)，往上为负 y。
-  // 每条印记长成一根枝条：从父枝上某个点斜着伸出去，枝条末端挂着那条印记。
-  // 父枝可以有子枝，但不无限：每个"着生点"最多挂 3 个，深度最多 5 层。
+  // 一根相对粗的主干；每条登记在案的鱼，从主干上长出一根自己的支干。
+  // 支干是二叉分型的：一条印记占一个节点——节点是那段枝的末端，
+  // 有孩子的节点是分叉点，印记就挂在分叉上；没孩子的就是枝梢。
+  // 堆式编号：节点 i 的两个孩子是 2i+1（左）、2i+2（右），
+  // 于是越老的印记离主干越近，越新的长在越靠外的梢上。
 
-  var MAX_DEPTH = 5
-  var MAX_CHILDREN = 3
+  var fishBranches = []     // { name, branch, hue }
+  var rings = []            // 年轮：主干上鱼枝着生点的节疤（5 条里程碑）
+  var leafTufts = []        // 一簇新叶：带叶脉的扇形叶簇（25 条里程碑）
+  var flowers = []          // 一树花：开在枝梢（50 条里程碑）
+  var fruits = []           // 果实：吊在枝下（100 条里程碑起）
+  var charms = []           // 连击徽章：挂在自己枝根的小饰物，断了就摘
 
-  function buildTree(list) {
+  function hueOf(name) {
+    var h = 0
+    for (var i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360
+    return h
+  }
+
+  function buildTree(list, fishList) {
     branches = []
     entries = []
     leafClusters = []
+    fishBranches = []
+    rings = []
+    leafTufts = []
+    flowers = []
+    fruits = []
+    charms = []
 
-    var trunkHeight = Math.min(560, 300 + list.length * 4.6)
+    // 枝的顺序 = 名录顺序（入园先后）；印记里有、名录里还没有的鱼，按第一次出现排在其后
+    var order = []
+    var seen = {}
+    ;(Array.isArray(fishList) ? fishList : []).forEach(function (fish) {
+      var name = fish && fish.name
+      if (name && !seen[name]) { seen[name] = true; order.push(name) }
+    })
+    list.forEach(function (node) {
+      if (!seen[node.fish]) { seen[node.fish] = true; order.push(node.fish) }
+    })
+
+    var byFish = {}
+    var orderInList = {}
+    order.forEach(function (name) { byFish[name] = [] })
+    list.forEach(function (node, ni) {
+      if (byFish[node.fish] === undefined) byFish[node.fish] = []
+      byFish[node.fish].push(node)
+      orderInList[node.id] = ni
+    })
+
+    var fishCount = order.length
+    var trunkHeight = Math.min(640, 240 + Math.max(1, fishCount) * 110 + Math.min(160, list.length * 2))
     var trunk = {
       id: 'trunk',
       parent: null,
@@ -237,108 +301,190 @@
       x: 0, y: 0,
       angle: -Math.PI / 2,     // 往正上方
       length: trunkHeight,
-      width: 13,
-      birth: bornAt - 900,
+      width: 24,               // 主干就是要比支干粗一截
+      tipWidth: 11,
+      birth: bornAt - 1200,
       children: [],
-      slots: [],
-      seed: 7
+      seed: 7,
+      fish: null
     }
     branches.push(trunk)
 
-    // 主干上开几个着生点，像真正的分枝
-    var trunkSlots = Math.max(6, Math.round(trunkHeight / 70))
-    for (var i = 0; i < trunkSlots; i++) {
-      var at = 0.12 + (i / Math.max(1, trunkSlots - 1)) * 0.84
-      trunk.slots.push({ branch: trunk, at: at, taken: 0 })
-    }
-
-    function pickSlot() {
-      // 优先选还能挂、且位置靠外的着生点；同分时用印记的 seed 打散
-      var best = null
-      var bestScore = -Infinity
-      for (var b = 0; b < branches.length; b++) {
-        var branch = branches[b]
-        if (branch.depth >= MAX_DEPTH) continue
-        for (var s = 0; s < branch.slots.length; s++) {
-          var slot = branch.slots[s]
-          if (slot.taken >= MAX_CHILDREN) continue
-          // 越空、越靠上、越浅的着生点越先被选中；同类之间用随机打散
-          var score = (MAX_CHILDREN - slot.taken) * 1.2 + (1 - slot.at) * 0.6
-            - branch.depth * 0.9 + rand(branch.seed + s, slot.taken + 1) * 1.4
-          if (score > bestScore) { bestScore = score; best = slot }
-        }
-      }
-      return best
-    }
-
-    list.forEach(function (node, index) {
-      var slot = pickSlot()
-      if (slot === null) {
-        // 实在挂不下，就再长一层从更深处的枝条挑（放宽限制）
-        slot = { branch: branches[branches.length - 1], at: 0.9, taken: 0 }
-        slot.branch.slots.push(slot)
-      }
-      slot.taken += 1
-      var parent = slot.branch
-      var depth = parent.depth + 1
-      var side = rand(node.seed, 2) > 0.5 ? 1 : -1
-      var spread = depth === 1
-        ? 0.35 + rand(node.seed, 3) * 0.55
-        : 0.25 + rand(node.seed, 3) * 0.35
-      var length = parent.length * (0.78 - depth * 0.05) * (0.85 + rand(node.seed, 4) * 0.45)
-      length = Math.max(36, length)
-      var branch = {
-        id: 'b' + index,
-        parent: parent,
-        depth: depth,
-        angle: parent.angle + side * spread,
-        at: slot.at,
+    order.forEach(function (name, fi) {
+      var mine = byFish[name] || []
+      // 谁先入园，枝就长在主干更低的地方；左右交替着排
+      var at = fishCount === 1 ? 0.62 : 0.16 + (fi / (fishCount - 1)) * 0.72
+      var side = fi % 2 === 0 ? -1 : 1
+      var spread = 0.5 + rand(fi + 3, fi * 2 + 1) * 0.4
+      // 根段别太长，树冠的宽度靠二叉一层层铺出去；长短每条鱼随机浮动
+      var length = (130 + Math.min(90, mine.length * 4)) * (0.8 + rand(fi + 5, fi * 3 + 2) * 0.4)
+      var first = mine.length > 0 ? stampsById[mine[0].id] : undefined
+      var birth = typeof first === 'number' ? first - 200 : bornAt + fi * 260
+      var root = {
+        id: 'fish' + fi,
+        parent: trunk,
+        depth: 1,
+        angle: trunk.angle + side * spread,
+        at: at,
         length: length,
-        width: Math.max(1.6, 9 * Math.pow(0.66, depth)),
-        birth: (typeof stampsById[node.id] === 'number' ? stampsById[node.id] : bornAt) + 120,
+        width: 8.5,
+        tipWidth: 3.4,
+        birth: birth,
         children: [],
-        slots: [],
-        seed: node.seed,
-        entry: node
+        seed: 11 + fi * 101,
+        fish: name
       }
-      // 枝条自己也能再分枝
-      var slotCount = depth < 2 ? 2 : 1
-      for (var k = 0; k < slotCount; k++) {
-        branch.slots.push({ branch: branch, at: 0.45 + k * 0.4, taken: 0 })
-      }
-      parent.children.push(branch)
-      branches.push(branch)
-      entries.push({ node: node, branch: branch, index: index })
+      trunk.children.push(root)
+      branches.push(root)
+      fishBranches.push({ name: name, branch: root, hue: hueOf(name) })
 
-      // 末端加一小簇叶子，树才不显得光秃
-      if (depth >= 2) {
-        for (var l = 0; l < 3; l++) {
-          leafClusters.push({
-            branch: branch,
-            at: 0.75 + l * 0.1,
-            side: l % 2 === 0 ? 1 : -1,
-            size: 3 + rand(node.seed, l + 11) * 3,
-            phase: rand(node.seed, l + 21) * Math.PI * 2
-          })
+      // 二叉分型：第 ei 条印记占第 ei 个节点；节点 i 的两个孩子是 2i+1（左）、2i+2（右）
+      var limbOf = []
+      mine.forEach(function (node, ei) {
+        var limb
+        if (ei === 0) {
+          limb = root
+        } else {
+          var parent = limbOf[(ei - 1) >> 1]
+          var childSide = ei % 2 === 1 ? -1 : 1
+          var w = Math.max(1.6, parent.width * 0.66)
+          // 顶端优势往正上拉，张角和歪斜都随机；越出“朝上象限”的软钳回来（收 75%，不砍齐）
+          var angle = parent.angle + childSide * (0.24 + rand(node.seed, 3) * 0.5)
+            + (rand(node.seed, 8) - 0.5) * 0.25
+            + (-Math.PI / 2 - parent.angle) * 0.18
+          if (childSide < 0) {
+            if (angle > -Math.PI / 2) angle = -Math.PI / 2 - (angle + Math.PI / 2) * 0.25
+            if (angle < -Math.PI + 0.25) angle = -Math.PI + 0.25 + (-Math.PI + 0.25 - angle) * 0.25
+          } else {
+            if (angle < -Math.PI / 2) angle = -Math.PI / 2 + (-Math.PI / 2 - angle) * 0.25
+            if (angle > -0.25) angle = -0.25 - (angle + 0.25) * 0.25
+          }
+          limb = {
+            id: 'f' + fi + 'n' + ei,
+            parent: parent,
+            depth: parent.depth + 1,
+            angle: angle,
+            at: 1,
+            length: Math.max(34, parent.length * (0.55 + rand(node.seed, 4) * 0.4)),
+            width: w,
+            tipWidth: Math.max(0.8, w * 0.42),
+            birth: (typeof stampsById[node.id] === 'number' ? stampsById[node.id] : bornAt) + 60,
+            children: [],
+            seed: node.seed,
+            fish: name
+          }
+          parent.children.push(limb)
+          branches.push(limb)
         }
+        limbOf.push(limb)
+        entries.push({ node: node, branch: limb, order: orderInList[node.id] })
+
+        // 每个节点一小簇叶，印记像开在节点上的一朵
+        leafClusters.push({
+          branch: limb, at: 1,
+          side: ei % 2 === 0 ? -1 : 1,
+          size: 2.2 + rand(node.seed, 11) * 2,
+          phase: rand(node.seed, 21) * Math.PI * 2
+        })
+      })
+
+      // 没有孩子的枝梢补个芽
+      limbOf.forEach(function (limb) {
+        if (limb.children.length === 0) {
+          leafClusters.push({ branch: limb, at: 1, side: 1, size: 2.6, phase: rand(fi + limb.depth, 31) * Math.PI * 2 })
+        }
+      })
+
+      // —— 这条鱼挣来的东西：里程碑装饰（按印记数）+ 连击徽章（连着才挂着）——
+      var stats = null
+      ;(Array.isArray(fishList) ? fishList : []).forEach(function (f) {
+        if (f && f.name === name) stats = f
+      })
+      if (stats) {
+        var total = stats.total || 0
+        var terminals = limbOf.filter(function (l) { return l.children.length === 0 })
+        var REWARDS = [
+          { at: 5, kind: 'ring' },
+          { at: 10, kind: 'side' },
+          { at: 25, kind: 'leaves' },
+          { at: 50, kind: 'flowers' },
+          { at: 100, kind: 'fruit' },
+          { at: 200, kind: 'fruitMore' },
+          { at: 400, kind: 'fruitMore' }
+        ]
+        REWARDS.forEach(function (reward) {
+          if (total < reward.at) return
+          if (reward.kind === 'ring') {
+            // 一圈年轮：刻在主干上这根枝的着生点
+            rings.push({ at: root.at, hue: hueOf(name) })
+          } else if (reward.kind === 'side') {
+            // 第一根侧枝：真的从根段上多长出一根优雅的装饰枝
+            var sideLimb = {
+              id: 'fish' + fi + 'side', parent: root, depth: 2,
+              angle: root.angle - side * 0.4 + (-Math.PI / 2 - root.angle) * 0.1,
+              at: 0.5,
+              length: Math.max(60, root.length * (0.45 + rand(fi, 41) * 0.15)),
+              width: Math.max(1.6, root.width * 0.4),
+              tipWidth: 1,
+              birth: root.birth + 600,
+              children: [],
+              seed: 33 + fi * 17,
+              fish: name,
+              grace: true
+            }
+            root.children.push(sideLimb)
+            branches.push(sideLimb)
+            leafTufts.push({ branch: sideLimb, at: 0.95, phase: rand(fi, 43) * Math.PI * 2, size: 5 })
+          } else if (reward.kind === 'leaves') {
+            // 一簇新叶：树冠里三簇带叶脉的扇形叶簇
+            ;[0.25, 0.55, 0.85].forEach(function (k, ki) {
+              var limb = limbOf[Math.min(limbOf.length - 1, Math.round(limbOf.length * k))]
+              if (limb === undefined) return
+              leafTufts.push({ branch: limb, at: 0.7, phase: rand(fi, 45 + ki) * Math.PI * 2, size: 5.4 })
+            })
+          } else if (reward.kind === 'flowers') {
+            // 一树花：开在枝梢上
+            terminals.slice(0, 6).forEach(function (limb, ti) {
+              flowers.push({ branch: limb, phase: rand(fi, 50 + ti) * Math.PI * 2 })
+            })
+          } else if (reward.kind === 'fruit') {
+            // 一颗果实：吊在最新的枝梢下面
+            var host = terminals.length > 0 ? terminals[terminals.length - 1] : root
+            fruits.push({ branch: host, phase: rand(fi, 60) * Math.PI * 2 })
+          } else if (reward.kind === 'fruitMore') {
+            // 一片林子、鸟来了：先折算成多一颗果实，等真有人攒到再单独设计
+            fruits.push({ branch: root, phase: rand(fi, 60 + reward.at) * Math.PI * 2 })
+          }
+        })
+        // 连击徽章：🌿 新叶 / 🌸 花环 / 🍃 垂枝 / 🍎 结果，挂在枝根，断了连击就摘下来
+        ;(Array.isArray(stats.badges) ? stats.badges : []).forEach(function (badge, bi) {
+          charms.push({
+            kind: badge.days >= 30 ? 'fruitBig' : badge.days >= 14 ? 'droop' : badge.days >= 7 ? 'wreath' : 'leafPair',
+            branch: root,
+            at: 0.12 + bi * 0.13,
+            hue: hueOf(name),
+            phase: rand(fi, 70 + bi) * Math.PI * 2
+          })
+        })
       }
     })
 
-    // 算每条枝在父枝上的着生位置（世界坐标，逐帧随摆动重算）
+    // entries 的顺序要对齐清单（nodes 的顺序），点列表跳过去才指得对
+    entries.sort(function (a, b) { return a.order - b.order })
     return trunk
   }
 
-  /** 一条枝从哪儿长出来 */
-  function startOf(branch, t) {
+  /** 一条枝从哪儿长出来。量边界（full=true）时要让父链也按长满算，不然深枝的框会偏小 */
+  function startOf(branch, t, full) {
     if (branch.parent === null) return { x: branch.x, y: branch.y }
-    return pointAt(branch.parent, branch.at, t)
+    return pointAt(branch.parent, branch.at, t, full)
   }
 
   /** 枝上 at（0–1）处的世界坐标；at=1 就是枝梢。full=true 时按长满算（量边界用）。 */
   function pointAt(branch, at, t, full) {
-    var s = startOf(branch, t)
+    var s = startOf(branch, t, full)
     var sway = Math.sin(t / 2600 + branch.depth * 0.8 + (branch.seed % 37)) * (0.012 + branch.depth * 0.004)
-    var droop = palette().droop * 0.5 * branch.depth
+    var droop = palette().droop * 0.5 * Math.min(branch.depth, 4)
     var angle = branch.angle + sway + droop
     var grow = full ? 1 : growthOf(branch, t)
     return {
@@ -364,7 +510,7 @@
     var t = now()
     branches.forEach(function (branch) {
       var tip = pointAt(branch, 1, t, true)
-      var base = startOf(branch, t)
+      var base = startOf(branch, t, true)
       ;[tip, base].forEach(function (p) {
         if (p.x < minX) minX = p.x
         if (p.x > maxX) maxX = p.x
@@ -512,8 +658,10 @@
       return
     }
 
-    // 从主干开始递归画：先画枝干，再画叶与花
+    // 从主干开始递归画：先画枝干，再画奖励与叶与花
     drawBranch(branches[0], t, pal)
+    drawDecorations(t, pal)
+    drawFishLabels(t)
     drawLeaves(t, pal)
     drawEntries(t, pal)
 
@@ -536,27 +684,65 @@
 
   function rgba(hex, a) { return hexToRgba(hex, a) }
 
+  /** 枝上 at（0–1）处的粗细：从根到梢收窄 */
+  function widthAt(branch, at) {
+    var tip = branch.tipWidth !== undefined ? branch.tipWidth : Math.max(1, branch.width * 0.3)
+    return branch.width + (tip - branch.width) * at
+  }
+
   function drawBranch(branch, t, pal) {
     var grow = growthOf(branch, t)
     if (grow <= 0) return
-    var start = startOf(branch, t)
-    var end = tipOf(branch, t)
-    var a = screen(start)
-    var b = screen(end)
+    var steps = branch.depth === 0 ? 12 : branch.depth === 1 ? 8 : 3
+    var pts = []
+    for (var i = 0; i <= steps; i++) pts.push(screen(pointAt(branch, i / steps, t)))
 
-    ctx.strokeStyle = hexToRgba(pal.bark, branch.depth === 0 ? 0.85 : 0.62)
-    ctx.lineWidth = Math.max(1, branch.width * view.scale)
-    ctx.lineCap = 'round'
-    wobbleLine(ctx, a.x, a.y, b.x, b.y, branch.seed % 997, t, (1.6 + branch.depth * 0.4) * Math.max(0.7, view.scale))
-    ctx.lineCap = 'butt'
+    // 中轴轻轻弯一点，才不像筷子；奖励侧枝多弯一档，优雅些
+    var amount = (branch.depth === 0 ? 2.4 : 1.2 + branch.depth * 0.3) * Math.max(0.7, view.scale)
+    if (branch.grace) amount *= 1.5
+    for (var i = 1; i < steps; i++) {
+      var wob = Math.sin(branch.seed % 997 * 3.1 + i * 1.7) * amount + Math.sin(t / 2600 + branch.seed + i) * amount * 0.35
+      var prev = pts[i - 1], next = pts[i + 1]
+      var dx = next.x - prev.x, dy = next.y - prev.y
+      var len = Math.hypot(dx, dy) || 1
+      pts[i] = { x: pts[i].x + (-dy / len) * wob, y: pts[i].y + (dx / len) * wob }
+    }
+
+    // 主干用树皮色；每条鱼的支干往这条鱼自己的颜色里掺一点，认得出是谁的枝
+    var color = pal.bark
+    if (branch.depth === 1) color = mixRgb(pal.bark, hslToRgb(hueOf(branch.fish || ''), 0.42, 0.52), 0.28)
+    var alpha = branch.depth === 0 ? 0.88 : branch.depth === 1 ? 0.78 : 0.6
+    ctx.fillStyle = withAlpha(color, alpha)
+
+    var left = [], right = []
+    for (var i = 0; i <= steps; i++) {
+      var prev = pts[Math.max(0, i - 1)], next = pts[Math.min(steps, i + 1)]
+      var dx = next.x - prev.x, dy = next.y - prev.y
+      var len = Math.hypot(dx, dy) || 1
+      var nx = -dy / len, ny = dx / len
+      var at = i / steps
+      var w = widthAt(branch, at) * (0.35 + 0.65 * grow) * view.scale / 2
+      if (branch.depth === 0 && at < 0.18) {
+        w *= 1 + 0.5 * Math.pow(1 - at / 0.18, 2)   // 根部外扩，站得稳
+      }
+      left.push({ x: pts[i].x + nx * w, y: pts[i].y + ny * w })
+      right.push({ x: pts[i].x - nx * w, y: pts[i].y - ny * w })
+    }
+    ctx.beginPath()
+    ctx.moveTo(left[0].x, left[0].y)
+    for (var i = 1; i <= steps; i++) ctx.lineTo(left[i].x, left[i].y)
+    for (var i = steps; i >= 0; i--) ctx.lineTo(right[i].x, right[i].y)
+    ctx.closePath()
+    ctx.fill()
 
     // 枝梢的一点光，让轮廓柔一点
-    if (branch.depth >= 2) {
+    if (branch.depth >= 1) {
+      var b = pts[steps]
       var bx = b.x * bloomScale
       var by = b.y * bloomScale
-      var br = Math.max(2, 10 * branch.width * bloomScale)
+      var br = Math.max(2, (branch.depth === 1 ? 6 : 10) * branch.width * bloomScale)
       var g = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
-      g.addColorStop(0, hexToRgba(pal.leaf, 0.22))
+      g.addColorStop(0, hexToRgba(pal.leaf, 0.2))
       g.addColorStop(1, 'rgba(0,0,0,0)')
       bloomCtx.fillStyle = g
       bloomCtx.beginPath()
@@ -565,6 +751,156 @@
     }
 
     branch.children.forEach(function (child) { drawBranch(child, t, pal) })
+  }
+
+  /** 年轮、花、果实，还有连击徽章的小挂饰 */
+  function drawDecorations(t, pal) {
+    // 年轮：主干上每根鱼枝的着生点留一圈节疤
+    rings.forEach(function (ring) {
+      var p = pointAt(branches[0], ring.at, t)
+      var s = screen(p)
+      var w = widthAt(branches[0], ring.at) * view.scale
+      ctx.strokeStyle = 'rgba(25, 18, 12, .45)'
+      ctx.lineWidth = 1.2
+      ctx.beginPath()
+      ctx.ellipse(s.x, s.y, w * 0.52, Math.max(2, w * 0.16), 0, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.strokeStyle = 'hsla(' + ring.hue + ', 50%, 60%, .3)'
+      ctx.beginPath()
+      ctx.ellipse(s.x, s.y, w * 0.42, Math.max(1.5, w * 0.11), 0, 0, Math.PI * 2)
+      ctx.stroke()
+    })
+
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    // 花：围着枝梢的印记点开一圈五瓣，印记点正好做花心
+    flowers.forEach(function (flower) {
+      var grow = growthOf(flower.branch, t)
+      if (grow < 0.6) return
+      var p = pointAt(flower.branch, 1, t)
+      var s = screen(p)
+      var r = 4.6 * Math.max(0.8, view.scale)
+      var pulse = 0.85 + 0.15 * Math.sin(t / 900 + flower.phase)
+      for (var k = 0; k < 5; k++) {
+        var a = flower.phase + k / 5 * Math.PI * 2 + t / 4200
+        ctx.fillStyle = 'rgba(255, 157, 198, ' + (0.8 * pulse).toFixed(2) + ')'
+        ctx.beginPath()
+        ctx.ellipse(s.x + Math.cos(a) * r, s.y + Math.sin(a) * r, r * 0.75, r * 0.52, a, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      var bx = s.x * bloomScale
+      var by = s.y * bloomScale
+      var br = Math.max(2, r * 5 * bloomScale)
+      var g = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
+      g.addColorStop(0, 'rgba(255, 157, 198, .3)')
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      bloomCtx.fillStyle = g
+      bloomCtx.beginPath()
+      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
+      bloomCtx.fill()
+    })
+    // 果实：吊在枝梢下面的一颗红果
+    fruits.forEach(function (fruit) {
+      var grow = growthOf(fruit.branch, t)
+      if (grow < 0.6) return
+      var a = screen(pointAt(fruit.branch, 1, t))
+      var s = screen(pointAt(fruit.branch, 1.14, t))
+      var r = 4.2 * Math.max(0.8, view.scale) * grow
+      ctx.strokeStyle = 'rgba(120, 90, 60, .7)'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(s.x, s.y)
+      ctx.stroke()
+      ctx.fillStyle = 'rgba(224, 90, 78, .95)'
+      ctx.beginPath()
+      ctx.arc(s.x, s.y, r, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.fillStyle = 'rgba(255, 170, 150, .8)'
+      ctx.beginPath()
+      ctx.arc(s.x - r * 0.3, s.y - r * 0.3, r * 0.28, 0, Math.PI * 2)
+      ctx.fill()
+      var bx = s.x * bloomScale
+      var by = s.y * bloomScale
+      var br = Math.max(2, r * 5 * bloomScale)
+      var g2 = bloomCtx.createRadialGradient(bx, by, 0, bx, by, br)
+      g2.addColorStop(0, 'rgba(224, 90, 78, .3)')
+      g2.addColorStop(1, 'rgba(0,0,0,0)')
+      bloomCtx.fillStyle = g2
+      bloomCtx.beginPath()
+      bloomCtx.arc(bx, by, br, 0, Math.PI * 2)
+      bloomCtx.fill()
+    })
+    // 连击徽章挂饰：花环套在枝上，新叶一对，垂枝往下垂，结果结在枝边
+    charms.forEach(function (charm) {
+      var grow = growthOf(charm.branch, t)
+      if (grow < 0.5) return
+      var p = pointAt(charm.branch, charm.at, t)
+      var s = screen(p)
+      var w = widthAt(charm.branch, charm.at) * view.scale
+      if (charm.kind === 'wreath') {
+        ctx.strokeStyle = 'rgba(255, 157, 198, .8)'
+        ctx.lineWidth = 1.4
+        ctx.beginPath()
+        ctx.ellipse(s.x, s.y, w + 3.5 * view.scale, w * 0.4 + 1.2, Math.sin(t / 2600 + charm.phase) * 0.2, 0, Math.PI * 2)
+        ctx.stroke()
+      } else if (charm.kind === 'leafPair') {
+        for (var k = -1; k <= 1; k += 2) {
+          ctx.fillStyle = hexToRgba(pal.leaf, .9)
+          ctx.save()
+          ctx.translate(s.x, s.y)
+          ctx.rotate(charm.phase + k * 0.9 + Math.sin(t / 700 + charm.phase) * 0.2)
+          ctx.beginPath()
+          ctx.ellipse(4.5 * view.scale, 0, 4.5 * view.scale, 2 * view.scale, 0, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.restore()
+        }
+      } else if (charm.kind === 'droop') {
+        var sway = Math.sin(t / 1600 + charm.phase) * 3 * view.scale
+        ctx.strokeStyle = hexToRgba(pal.leaf, .65)
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.moveTo(s.x, s.y)
+        ctx.quadraticCurveTo(s.x + sway * 0.4, s.y + 7 * view.scale, s.x + sway, s.y + 13 * view.scale)
+        ctx.stroke()
+        ctx.fillStyle = hexToRgba(pal.leaf, .85)
+        ctx.beginPath()
+        ctx.ellipse(s.x + sway, s.y + 14 * view.scale, 2.6 * view.scale, 1.6 * view.scale, sway * 0.05, 0, Math.PI * 2)
+        ctx.fill()
+      } else {
+        var r = 3 * Math.max(0.8, view.scale)
+        ctx.fillStyle = 'rgba(224, 90, 78, .9)'
+        ctx.beginPath()
+        ctx.arc(s.x + w + 2 * view.scale, s.y, r, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = 'rgba(255, 170, 150, .75)'
+        ctx.beginPath()
+        ctx.arc(s.x + w + 2 * view.scale - r * 0.3, s.y - r * 0.3, r * 0.25, 0, Math.PI * 2)
+        ctx.fill()
+      }
+    })
+    ctx.restore()
+  }
+
+  /** 每根支干根部标一条鱼的名字，一眼看清哪根枝是谁的 */
+  function drawFishLabels(t) {
+    var scale = Math.max(0.75, Math.min(1.5, view.scale))
+    ctx.save()
+    ctx.font = '600 ' + Math.round(12 * scale) + 'px -apple-system, "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif'
+    ctx.textBaseline = 'middle'
+    fishBranches.forEach(function (fb) {
+      var grow = growthOf(fb.branch, t)
+      if (grow < 0.3) return
+      var p = pointAt(fb.branch, 0.12, t)
+      var s = screen(p)
+      var tip = pointAt(fb.branch, 1, t)
+      var out = (tip.x - p.x) >= 0 ? 1 : -1
+      var pad = widthAt(fb.branch, 0.12) * view.scale / 2 + 7 * scale
+      ctx.textAlign = out > 0 ? 'left' : 'right'
+      ctx.fillStyle = 'hsla(' + fb.hue + ', 60%, 74%, ' + (0.5 + 0.4 * grow).toFixed(2) + ')'
+      ctx.fillText(fb.name, s.x + out * pad, s.y)
+    })
+    ctx.restore()
   }
 
   function drawLeaves(t, pal) {
@@ -642,27 +978,6 @@
       item.radius = radius * 2.6 + 8
     })
     ctx.restore()
-  }
-
-  function wobbleLine(context, x1, y1, x2, y2, seed, t, amount) {
-    var dx = x2 - x1, dy = y2 - y1
-    var length = Math.hypot(dx, dy) || 1
-    var nx = -dy / length, ny = dx / length
-    var segments = length > 90 ? 4 : length > 40 ? 3 : 2
-    var points = [{ x: x1, y: y1 }]
-    for (var i = 1; i < segments; i++) {
-      var k = i / segments
-      var wobble = Math.sin(seed * 3.1 + i * 1.7) * amount + Math.sin(t / 2600 + seed + i) * amount * 0.35
-      points.push({ x: x1 + dx * k + nx * wobble, y: y1 + dy * k + ny * wobble })
-    }
-    points.push({ x: x2, y: y2 })
-    context.beginPath()
-    context.moveTo(points[0].x, points[0].y)
-    for (var j = 1; j < points.length - 1; j++) {
-      context.quadraticCurveTo(points[j].x, points[j].y, (points[j].x + points[j + 1].x) / 2, (points[j].y + points[j + 1].y) / 2)
-    }
-    context.lineTo(points[points.length - 1].x, points[points.length - 1].y)
-    context.stroke()
   }
 
   function findNode(x, y) {
@@ -913,7 +1228,7 @@
     })
     if (firstLoad) bornAt = at
 
-    buildTree(nodes)
+    buildTree(nodes, data.fishes)
 
     countEl.textContent = nodes.length === 0
       ? '还没有印记 · 第一条永远是最重的'
